@@ -130,9 +130,17 @@ def set_mac_volume(volume: int, muted: bool = False, music_volume: int = 100) ->
         return False, e.stderr.strip()
 
 
-def play_apple_music(playlist_name: str) -> tuple[bool, str]:
-    """Apple Musicの指定プレイリストを再生する"""
-    script = f'tell application "Music" to play playlist "{playlist_name}"'
+def play_apple_music(playlist_name: str, repeat: bool = False) -> tuple[bool, str]:
+    """Apple Musicの指定プレイリストを再生する（repeat=Trueで全曲リピート）"""
+    if repeat:
+        script = (
+            'tell application "Music"\n'
+            '    set song repeat to all\n'
+            f'    play playlist "{playlist_name}"\n'
+            'end tell'
+        )
+    else:
+        script = f'tell application "Music" to play playlist "{playlist_name}"'
     try:
         result = subprocess.run(
             ["osascript", "-e", script],
@@ -264,8 +272,8 @@ async def on_message(message: discord.Message):
         if not vol_ok:
             print(f"⚠️ 音量設定警告: {vol_msg}")
 
-        # 3. Apple Musicでプレイリストを再生
-        success, detail = play_apple_music(PLAYLIST_NAME)
+        # 3. Apple Musicでプレイリストをリピート再生（エンドレス）
+        success, detail = play_apple_music(PLAYLIST_NAME, repeat=True)
         if success:
             # 再生が始まるまで少し待ってから監視フラグをONにする
             await asyncio.sleep(1)
