@@ -4,6 +4,19 @@
 
 ---
 
+## 運用改善: Discord AIエージェント (`discord-ai-agent`) のモデル自動追従化
+
+- **プロジェクトディレクトリ:** [projects/discord-ai-agent/](../projects/discord-ai-agent/)
+- **ステータス:** **実装完了・構文＆自動選択ロジックテスト合格**
+- **最終更新:** 2026-12-03
+- **対応内容:**
+  1. **不具合原因:** `.model_settings.json` に固定保存されていた `gemini-3.8-flash-low` が Gemini アップデートで廃止され、Discord からの指示がエラーになっていた。
+  2. **モデル自動追従モードの導入:** `bot.py` に `agy models` の出力を動的パース・TTLキャッシュする仕組みと、`auto-fast`（表チャット：最新バージョンの軽量・高速系＋指定 effort） / `auto-pro`（裏エージェント：最新バージョンの最上位・高性能系＋指定 effort）の自動選択ロジックを実装。
+  3. **無停止フォールバック:** 存在しないモデルが指定された場合やモデル関連エラーが発生した場合、`agy models` を再取得して自動切替リトライ（最終フォールバックは `--model` 無指定の標準）を行う安全機構を追加。
+  4. **設定更新:** `.model_settings.json` を `main_model="auto-fast"`, `bg_model="auto-pro"` に更新。
+
+---
+
 ## 構想・計画中プロジェクト: 対話型囲碁検討AI「Go Live Coach」(仮称)
 
 - **プロジェクトディレクトリ:** `projects/go-live-coach/` (新規立ち上げ予定)

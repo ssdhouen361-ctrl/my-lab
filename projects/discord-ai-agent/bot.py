@@ -38,11 +38,22 @@ AGY_MODE = os.getenv("AGY_MODE", "accept-edits")
 AGY_TIMEOUT_SECONDS = int(os.getenv("AGY_TIMEOUT_SECONDS", "900"))
 AGY_BG_TIMEOUT_SECONDS = int(os.getenv("AGY_BG_TIMEOUT_SECONDS", "0"))  # 0 = 時間制限なし
 AGY_MAX_BG_JOBS = int(os.getenv("AGY_MAX_BG_JOBS", "5"))
-AGY_MAIN_MODEL_DEFAULT = os.getenv("AGY_MAIN_MODEL", "").strip()
+AUTO_MODEL_FAST = "auto-fast"
+AUTO_MODEL_PRO = "auto-pro"
+AUTO_MODEL_ALIASES = {
+    "auto-fast": AUTO_MODEL_FAST,
+    "auto:fast": AUTO_MODEL_FAST,
+    "fast": AUTO_MODEL_FAST,
+    "auto-pro": AUTO_MODEL_PRO,
+    "auto:pro": AUTO_MODEL_PRO,
+    "pro": AUTO_MODEL_PRO,
+}
+AGY_MAIN_MODEL_DEFAULT = os.getenv("AGY_MAIN_MODEL", AUTO_MODEL_FAST).strip()
 AGY_MAIN_EFFORT_DEFAULT = os.getenv("AGY_MAIN_EFFORT", "low").strip()
-AGY_BG_MODEL_DEFAULT = os.getenv("AGY_BG_MODEL", "").strip()
-AGY_BG_EFFORT_DEFAULT = os.getenv("AGY_BG_EFFORT", "high").strip()
+AGY_BG_MODEL_DEFAULT = os.getenv("AGY_BG_MODEL", AUTO_MODEL_PRO).strip()
+AGY_BG_EFFORT_DEFAULT = os.getenv("AGY_BG_EFFORT", "xhigh").strip()
 VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+MODELS_CACHE_TTL_SECONDS = int(os.getenv("AGY_MODELS_CACHE_TTL", "3600"))
 AUTO_GIT_PUSH = os.getenv("AUTO_GIT_PUSH", "true").lower() == "true"
 
 _raw_allowed_ids = os.getenv("DISCORD_ALLOWED_USER_IDS", "").strip()
@@ -61,6 +72,9 @@ _agent_lock: Optional[asyncio.Lock] = None
 _git_lock: Optional[asyncio.Lock] = None
 current_agy_proc: Optional[asyncio.subprocess.Process] = None
 stop_requested: bool = False
+_cached_models: list[str] = []
+_cached_models_ts: float = 0.0
+_models_lock: Optional[asyncio.Lock] = None
 
 
 @dataclass
@@ -189,10 +203,18 @@ def save_model_settings(settings: dict[str, str]) -> None:
     )
 
 
-def format_model_profile(model: str, effort: str) -> str:
+def normalize_model_setting(value: str) -> str:
+    """モデル設定文字列を正規化する（auto系エイリアスの統一など）"""
+    v = value.strip()
+    return AUTO_MODEL_ALIASES.get(v.lower(), v)
+
+
+def format_model_profile(model: str, effort: str, resolved_model: Optional[str] = None) -> str:
     """モデル名と思考量の表示用ラベルを返す"""
     m = model if model else "標準(default)"
     e = effort if effort else "標準(default)"
+    if resolved_model and resolved_model != model:
+        return f"model=`{m}` (→ `{resolved_model}`) / effort=`{e}`"
     return f"model=`{m}` / effort=`{e}`"
 
 
@@ -201,6 +223,209 @@ def format_model_settings_summary(settings: Optional[dict[str, str]] = None) -> 
     s = settings or load_model_settings()
     main_label = format_model_profile(s["main_model"], s["main_effort"])
     bg_label = format_model_profile(s["bg_model"], s["bg_effort"])
+    return f"- 💬 表チャット（普段の会話・音声）: {main_label}\n- 🚀 裏エージェント（`!bg` 開発・設計）: {bg_label}"
+
+
+def get_models_lock() -> asyncio.Lock:
+    global _models_lock
+    if _models_lock is None:
+        _models_lock = asyncio.Lock()
+    return _models_lock
+
+
+def parse_agy_models_output(output: str) -> list[str]:
+    """`agy models` の標準出力から利用可能なモデルID一覧を抽出する"""
+    models: list[str] = []
+    seen: set[str] = set()
+    for raw_line in output.splitlines():
+        # スピナー制御文字(\r)を含む行の最後のセグメントを取り出す
+        line = raw_line.split("\r")[-1].strip()
+        if not line:
+            continue
+        first_token = line.split()[0]
+        if first_token in ("Fetching", "available", "models..."):
+            continue
+        if re.match(r"^[a-z0-9][a-z0-9._-]+$", first_token) and "-" in first_token:
+            if first_token not in seen:
+                seen.add(first_token)
+                models.append(first_token)
+    return models
+
+
+def _extract_gemini_version(model_id: str) -> tuple[int, ...]:
+    """gemini-X(.Y)-... から比較用のバージョンタプルを抽出する"""
+    m = re.match(r"^gemini-(\d+(?:\.\d+)?)(?:-|$)", model_id.lower())
+    if not m:
+        return (0, 0)
+    parts = [int(p) for p in m.group(1).split(".")]
+    while len(parts) < 2:
+        parts.append(0)
+    return tuple(parts)
+
+
+def select_best_gemini_model(
+    available_models: list[str],
+    mode: str,
+    preferred_effort: str = "",
+) -> Optional[str]:
+    """
+    利用可能なモデル一覧から、目的（auto-fast / auto-pro）に合った
+    最新バージョンの Gemini モデルを自動選択する。
+    """
+    candidates = [
+        m for m in available_models
+        if m.lower().startswith("gemini-") and "orchestrator" not in m.lower()
+    ]
+    if not candidates:
+        return None
+
+    if mode == AUTO_MODEL_FAST:
+        tier_weights = {
+            "hydrogen": 60,
+            "flash": 50,
+            "lite": 40,
+            "mini": 35,
+            "carbon": 20,
+            "argon": 15,
+            "pro": 10,
+            "neon": 5,
+            "ultra": 5,
+        }
+        default_effort_weights = {
+            "low": 50,
+            "medium": 40,
+            "high": 30,
+            "": 20,
+            "xhigh": 10,
+            "max": 5,
+        }
+    else:  # AUTO_MODEL_PRO
+        tier_weights = {
+            "neon": 60,
+            "ultra": 55,
+            "pro": 50,
+            "carbon": 35,
+            "argon": 25,
+            "hydrogen": 10,
+            "flash": 10,
+        }
+        default_effort_weights = {
+            "xhigh": 50,
+            "high": 45,
+            "max": 40,
+            "medium": 30,
+            "": 20,
+            "low": 10,
+        }
+
+    pref = preferred_effort.strip().lower()
+
+    def score(model_id: str) -> tuple[tuple[int, ...], int, int]:
+        low_id = model_id.lower()
+        version = _extract_gemini_version(low_id)
+
+        tier_score = 0
+        for kw, w in tier_weights.items():
+            if f"-{kw}-" in low_id or low_id.endswith(f"-{kw}"):
+                tier_score = max(tier_score, w)
+
+        suffix_effort = ""
+        for eff in VALID_EFFORTS:
+            if low_id.endswith(f"-{eff}"):
+                suffix_effort = eff
+                break
+
+        if pref and suffix_effort == pref:
+            effort_score = 100
+        else:
+            effort_score = default_effort_weights.get(suffix_effort, 15)
+
+        return (version, tier_score, effort_score)
+
+    return max(candidates, key=score)
+
+
+async def get_available_models(force_refresh: bool = False) -> list[str]:
+    """`agy models` を実行して利用可能モデル一覧を取得する（TTLキャッシュ付き）"""
+    global _cached_models, _cached_models_ts
+    now = time.monotonic()
+    if not force_refresh and _cached_models and (now - _cached_models_ts) < MODELS_CACHE_TTL_SECONDS:
+        return list(_cached_models)
+
+    async with get_models_lock():
+        now = time.monotonic()
+        if not force_refresh and _cached_models and (now - _cached_models_ts) < MODELS_CACHE_TTL_SECONDS:
+            return list(_cached_models)
+
+        if not os.path.exists(AGY_BIN):
+            return list(_cached_models)
+
+        env = os.environ.copy()
+        env["PATH"] = f"{Path(AGY_BIN).parent}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                AGY_BIN,
+                "models",
+                cwd=str(REPO_DIR),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+            )
+            out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=25)
+            out_txt = out_b.decode("utf-8", errors="replace")
+            parsed = parse_agy_models_output(out_txt)
+            if parsed:
+                _cached_models = parsed
+                _cached_models_ts = time.monotonic()
+                return list(_cached_models)
+        except Exception as e:
+            print(f"⚠️ agy models 取得失敗: {e}")
+
+    return list(_cached_models)
+
+
+async def resolve_model_for_run(
+    configured_model: str,
+    configured_effort: str,
+    force_refresh: bool = False,
+) -> tuple[str, str]:
+    """
+    設定されたモデル名（auto-fast / auto-pro / 固定名 / 空文字）を
+    実際に `agy --model` へ渡すモデルIDへ解決する。
+    戻り値: (実モデルID または "", 表示用解決名)
+    """
+    norm = normalize_model_setting(configured_model)
+    if not norm:
+        return "", "標準(default)"
+
+    available = await get_available_models(force_refresh=force_refresh)
+
+    if norm in (AUTO_MODEL_FAST, AUTO_MODEL_PRO):
+        if available:
+            chosen = select_best_gemini_model(available, norm, configured_effort)
+            if chosen:
+                return chosen, chosen
+        # 取得失敗時は --model を渡さず agy 標準にフォールバック
+        return "", "標準(fallback)"
+
+    # 固定モデル名が指定されている場合でも、一覧に存在しなければ標準へフォールバック
+    if available and norm not in available:
+        print(f"⚠️ 指定モデル '{norm}' が agy models に存在しないため標準(default)へフォールバックします。")
+        return "", f"標準(fallback: '{norm}' 不在)"
+
+    return norm, norm
+
+
+async def format_model_settings_summary_async(
+    settings: Optional[dict[str, str]] = None,
+    force_refresh: bool = False,
+) -> str:
+    """実解決モデル名付きの表・裏モデル設定サマリーを返す"""
+    s = settings or load_model_settings()
+    main_actual, _ = await resolve_model_for_run(s["main_model"], s["main_effort"], force_refresh=force_refresh)
+    bg_actual, _ = await resolve_model_for_run(s["bg_model"], s["bg_effort"], force_refresh=force_refresh)
+    main_label = format_model_profile(s["main_model"], s["main_effort"], main_actual or None)
+    bg_label = format_model_profile(s["bg_model"], s["bg_effort"], bg_actual or None)
     return f"- 💬 表チャット（普段の会話・音声）: {main_label}\n- 🚀 裏エージェント（`!bg` 開発・設計）: {bg_label}"
 
 
@@ -358,28 +583,8 @@ async def run_agy_prompt(
     )
 
     settings = load_model_settings()
-    selected_model = settings["bg_model"] if bg_job is not None else settings["main_model"]
+    configured_model = settings["bg_model"] if bg_job is not None else settings["main_model"]
     selected_effort = settings["bg_effort"] if bg_job is not None else settings["main_effort"]
-
-    cmd = [
-        AGY_BIN,
-        "-p",
-        wrapped_prompt,
-        "--output-format",
-        "json",
-        "--mode",
-        AGY_MODE,
-        "--sandbox",
-        "--dangerously-skip-permissions",
-        "--print-timeout",
-        f"{effective_timeout}s",
-    ]
-    if selected_model:
-        cmd.extend(["--model", selected_model])
-    if selected_effort:
-        cmd.extend(["--effort", selected_effort])
-    if conversation_id:
-        cmd.extend(["--conversation", conversation_id])
 
     env = os.environ.copy()
     env["PATH"] = f"{Path(AGY_BIN).parent}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -388,74 +593,116 @@ async def run_agy_prompt(
     if bg_job is None:
         stop_requested = False
 
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        cwd=str(REPO_DIR),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=env,
-    )
-    if bg_job is not None:
-        bg_job.proc = proc
-    else:
-        current_agy_proc = proc
+    selected_model, _ = await resolve_model_for_run(configured_model, selected_effort, force_refresh=False)
 
-    try:
-        if effective_timeout > 0:
-            stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                proc.communicate(),
-                timeout=effective_timeout + 30,
-            )
-        else:
-            stdout_bytes, stderr_bytes = await proc.communicate()
-    except asyncio.TimeoutError:
-        proc.kill()
-        await proc.wait()
-        return False, f"タイムアウト（{effective_timeout}秒）により処理を中断しました。", conversation_id
-    finally:
+    for attempt in range(2):
+        cmd = [
+            AGY_BIN,
+            "-p",
+            wrapped_prompt,
+            "--output-format",
+            "json",
+            "--mode",
+            AGY_MODE,
+            "--sandbox",
+            "--dangerously-skip-permissions",
+            "--print-timeout",
+            f"{effective_timeout}s",
+        ]
+        if selected_model:
+            cmd.extend(["--model", selected_model])
+        if selected_effort:
+            cmd.extend(["--effort", selected_effort])
+        if conversation_id:
+            cmd.extend(["--conversation", conversation_id])
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            cwd=str(REPO_DIR),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
         if bg_job is not None:
-            bg_job.proc = None
+            bg_job.proc = proc
         else:
-            current_agy_proc = None
+            current_agy_proc = proc
 
-    was_cancelled = bg_job.cancel_requested if bg_job is not None else stop_requested
-    if was_cancelled:
-        return False, "__STOPPED_BY_USER__", conversation_id
+        try:
+            if effective_timeout > 0:
+                stdout_bytes, stderr_bytes = await asyncio.wait_for(
+                    proc.communicate(),
+                    timeout=effective_timeout + 30,
+                )
+            else:
+                stdout_bytes, stderr_bytes = await proc.communicate()
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            return False, f"タイムアウト（{effective_timeout}秒）により処理を中断しました。", conversation_id
+        finally:
+            if bg_job is not None:
+                bg_job.proc = None
+            else:
+                current_agy_proc = None
 
-    stdout_text = stdout_bytes.decode("utf-8", errors="replace").strip()
-    stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
+        was_cancelled = bg_job.cancel_requested if bg_job is not None else stop_requested
+        if was_cancelled:
+            return False, "__STOPPED_BY_USER__", conversation_id
 
-    parsed = extract_json_result(stdout_text)
-    new_conv_id = (parsed.get("conversation_id") if parsed else None) or conversation_id
-    if proc.returncode != 0:
-        detail = stderr_text or stdout_text or f"終了コード: {proc.returncode}"
-        if "print_timeout" in detail or "DEADLINE_EXCEEDED" in detail:
-            partial_resp = ((parsed or {}).get("response") or "").strip()
-            msg = (
-                f"作業が {effective_timeout}秒 を超えたため一時中断しました。\n"
-                "「続きをお願い」と送れば、同じ会話の途中から再開できます。"
+        stdout_text = stdout_bytes.decode("utf-8", errors="replace").strip()
+        stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
+
+        parsed = extract_json_result(stdout_text)
+        new_conv_id = (parsed.get("conversation_id") if parsed else None) or conversation_id
+        if proc.returncode != 0:
+            detail = stderr_text or stdout_text or f"終了コード: {proc.returncode}"
+            lower_detail = detail.lower()
+            is_model_err = any(
+                kw in lower_detail
+                for kw in ("model", "not found", "unknown", "invalid", "deprecated", "unsupported")
             )
-            if partial_resp:
-                msg += f"\n\n【途中までの出力】\n{partial_resp[:1200]}"
-            return False, msg, new_conv_id
-        return False, f"agy 実行エラー:\n```\n{detail[:1500]}\n```", new_conv_id
+            if attempt == 0 and selected_model and is_model_err:
+                refreshed_model, _ = await resolve_model_for_run(
+                    configured_model, selected_effort, force_refresh=True
+                )
+                next_model = refreshed_model if refreshed_model != selected_model else ""
+                print(
+                    f"⚠️ モデル '{selected_model}' でエラーが発生したため "
+                    f"'{next_model or '標準(default)'}' へ切り替えて再試行します。"
+                )
+                selected_model = next_model
+                continue
 
-    if parsed:
-        new_conv_id = parsed.get("conversation_id") or conversation_id
-        status = parsed.get("status", "")
-        response_text = (parsed.get("response") or "").strip()
-        denied = parsed.get("denied_actions") or []
-        if status and status != "SUCCESS":
-            return False, f"agy ステータス異常 ({status}): {response_text or stderr_text}", new_conv_id
-        if not response_text:
-            detail = stderr_text or (f"拒否された操作: {denied}" if denied else "詳細不明")
-            return False, f"応答テキストが空でした。\n```\n{detail[:1000]}\n```", new_conv_id
-        return True, response_text, new_conv_id
+            if "print_timeout" in detail or "DEADLINE_EXCEEDED" in detail:
+                partial_resp = ((parsed or {}).get("response") or "").strip()
+                msg = (
+                    f"作業が {effective_timeout}秒 を超えたため一時中断しました。\n"
+                    "「続きをお願い」と送れば、同じ会話の途中から再開できます。"
+                )
+                if partial_resp:
+                    msg += f"\n\n【途中までの出力】\n{partial_resp[:1200]}"
+                return False, msg, new_conv_id
+            return False, f"agy 実行エラー:\n```\n{detail[:1500]}\n```", new_conv_id
 
-    # JSON解析できない場合のフォールバック
-    if stdout_text:
-        return True, stdout_text, conversation_id
-    return False, f"応答の解析に失敗しました。\n{stderr_text[:1000]}", conversation_id
+        if parsed:
+            new_conv_id = parsed.get("conversation_id") or conversation_id
+            status = parsed.get("status", "")
+            response_text = (parsed.get("response") or "").strip()
+            denied = parsed.get("denied_actions") or []
+            if status and status != "SUCCESS":
+                return False, f"agy ステータス異常 ({status}): {response_text or stderr_text}", new_conv_id
+            if not response_text:
+                detail = stderr_text or (f"拒否された操作: {denied}" if denied else "詳細不明")
+                return False, f"応答テキストが空でした。\n```\n{detail[:1000]}\n```", new_conv_id
+            return True, response_text, new_conv_id
+
+        # JSON解析できない場合のフォールバック
+        if stdout_text:
+            return True, stdout_text, conversation_id
+        return False, f"応答の解析に失敗しました。\n{stderr_text[:1000]}", conversation_id
+
+    return False, "agy の実行に失敗しました。", conversation_id
 
 
 def split_message(text: str, limit: int = MAX_DISCORD_LENGTH) -> list[str]:
@@ -659,14 +906,16 @@ async def on_ready():
     init_next_bg_job_id()
     bg_timeout_label = "無制限" if AGY_BG_TIMEOUT_SECONDS == 0 else f"{AGY_BG_TIMEOUT_SECONDS}秒"
     ms = load_model_settings()
+    main_actual, _ = await resolve_model_for_run(ms["main_model"], ms["main_effort"])
+    bg_actual, _ = await resolve_model_for_run(ms["bg_model"], ms["bg_effort"])
     target_desc = f"{', '.join(sorted(TARGET_CHANNELS))}（または '{TARGET_CHANNEL_PREFIX}*' で始まるチャンネル・スレッド）"
     print("==========================================")
     print(f"✅ Discord AIエージェント起動: {client.user}")
     print(f"👀 監視チャンネル: {target_desc}")
     print(f"📁 作業リポジトリ: {REPO_DIR}")
     print(f"🤖 実行コマンド: {AGY_BIN} (mode={AGY_MODE}, sandbox=True)")
-    print(f"🧠 表チャット設定: {format_model_profile(ms['main_model'], ms['main_effort'])}")
-    print(f"🚀 裏エージェント: 最大{AGY_MAX_BG_JOBS}並列 / タイムアウト={bg_timeout_label} / {format_model_profile(ms['bg_model'], ms['bg_effort'])}")
+    print(f"🧠 表チャット設定: {format_model_profile(ms['main_model'], ms['main_effort'], main_actual or None)}")
+    print(f"🚀 裏エージェント: 最大{AGY_MAX_BG_JOBS}並列 / タイムアウト={bg_timeout_label} / {format_model_profile(ms['bg_model'], ms['bg_effort'], bg_actual or None)}")
     print(f"🔄 GitHub自動プッシュ: {'ON' if AUTO_GIT_PUSH else 'OFF'}")
     print("==========================================")
 
@@ -714,49 +963,34 @@ async def on_message(message: discord.Message):
 
     # 組み込みコマンド: !models / モデル一覧
     if lower_text in ("!models", "モデル一覧", "モデル"):
-        env = os.environ.copy()
-        env["PATH"] = f"{Path(AGY_BIN).parent}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                AGY_BIN,
-                "models",
-                cwd=str(REPO_DIR),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=env,
-            )
-            out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=20)
-            out_txt = out_b.decode("utf-8", errors="replace").strip()
-            err_txt = err_b.decode("utf-8", errors="replace").strip()
-            models_output = out_txt or err_txt or "(出力なし)"
-        except Exception as e:
-            models_output = f"取得失敗: {e}"
-
-        summary = format_model_settings_summary()
+        models_list = await get_available_models(force_refresh=True)
+        models_output = "\n".join(models_list) if models_list else "(取得失敗またはモデルなし)"
+        summary = await format_model_settings_summary_async()
         await send_long_reply(
             message,
             f"🧠 **現在のモデル・思考量設定**\n{summary}\n\n"
             f"📋 **利用可能なモデル一覧 (`agy models`)**\n```\n{models_output[:1300]}\n```\n"
             "💡 変更例:\n"
-            "- 表チャットを変更: `!model <モデル名>` / `!effort low`\n"
-            "- 裏エージェントを変更: `!model bg <モデル名>` / `!effort bg high`\n"
+            "- 自動追従（推奨）: `!model auto-fast`（表: 最新高速系） / `!model bg auto-pro`（裏: 最新最上位系）\n"
+            "- 固定モデルに変更: `!model <モデル名>` / `!model bg <モデル名>`\n"
             "- 初期設定に戻す: `!model reset`",
         )
         return
 
-    # 組み込みコマンド: !model [bg] <モデル名|default|reset>
+    # 組み込みコマンド: !model [bg] <モデル名|auto-fast|auto-pro|default|reset>
     norm_raw = ("!" + raw_text[1:]) if raw_text.startswith("！") else raw_text
     model_cmd_match = re.match(r"^!model(?:\s+(.*))?$", norm_raw, flags=re.IGNORECASE)
     if model_cmd_match:
         arg = (model_cmd_match.group(1) or "").strip()
         settings = load_model_settings()
         if not arg:
+            summary = await format_model_settings_summary_async(settings)
             await message.reply(
-                f"🧠 **現在のモデル・思考量設定**\n{format_model_settings_summary(settings)}\n\n"
+                f"🧠 **現在のモデル・思考量設定**\n{summary}\n\n"
                 "💡 使い方:\n"
                 "- 一覧を見る: `!models`\n"
-                "- 表チャットを変更: `!model <モデル名>`（標準に戻す: `!model default`）\n"
-                "- 裏エージェントを変更: `!model bg <モデル名>`（標準に戻す: `!model bg default`）\n"
+                "- 表チャットを変更: `!model auto-fast`（自動追従） / `!model <モデル名>` / `!model default`\n"
+                "- 裏エージェントを変更: `!model bg auto-pro`（自動追従） / `!model bg <モデル名>` / `!model bg default`\n"
                 "- すべて初期値へ: `!model reset`",
                 mention_author=False,
             )
@@ -770,8 +1004,9 @@ async def on_message(message: discord.Message):
                 "bg_effort": AGY_BG_EFFORT_DEFAULT,
             }
             save_model_settings(defaults)
+            summary = await format_model_settings_summary_async(defaults)
             await message.reply(
-                f"🔄 モデル・思考量設定を初期値へリセットしました！\n{format_model_settings_summary(defaults)}",
+                f"🔄 モデル・思考量設定を初期値へリセットしました！\n{summary}",
                 mention_author=False,
             )
             return
@@ -788,11 +1023,14 @@ async def on_message(message: discord.Message):
 
         if new_val.lower() in ("default", "標準", "none", "clear"):
             new_val = ""
+        else:
+            new_val = normalize_model_setting(new_val)
         settings[target_key] = new_val
         save_model_settings(settings)
+        summary = await format_model_settings_summary_async(settings)
         await message.reply(
             f"✅ {target_label} のモデルを **`{new_val or '標準(default)'}`** に変更しました！\n"
-            f"{format_model_settings_summary(settings)}",
+            f"{summary}",
             mention_author=False,
         )
         return
@@ -1034,10 +1272,11 @@ async def on_message(message: discord.Message):
             if running_bg
             else f"0 / {AGY_MAX_BG_JOBS} 件（待機中）"
         )
+        summary = await format_model_settings_summary_async()
         await message.reply(
             f"🖥️ **稼働ステータス**\n"
             f"- `agy`: `{agy_ver}`\n"
-            f"{format_model_settings_summary()}\n"
+            f"{summary}\n"
             f"- 🚀 裏エージェント稼働: {bg_line}\n"
             f"- Git状態:\n```\n{git_branch}\n```",
             mention_author=False,
