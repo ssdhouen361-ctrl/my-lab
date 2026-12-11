@@ -69,15 +69,16 @@
 - **設計・運用マニュアル:** [docs/music-automation.md](../docs/music-automation.md)
 - **プログラム本体:** [projects/music-automation/bot.py](../projects/music-automation/bot.py)
 - **常駐設定ファイル:** [projects/music-automation/com.mylab.music-automation.plist](../projects/music-automation/com.mylab.music-automation.plist)
-- **最終更新:** 2026-11-18
+- **最終更新:** 2026-12-11
 
 ### 実装・構築済みの内容
 1. **Discord連携基盤の構築**:
    - `#mac-control` チャンネル、Webhook、および `MacMagicBot` を作成。
 2. **Mac mini 制御Bot (`bot.py`) の実装**:
    - `switchaudio-osx` (`/opt/homebrew/bin/SwitchAudioSource`) を導入し、イヤホン等が接続されていても起床時は強制的に `Mac miniのスピーカー` へ出力先を切り替える機能を実装。
-   - `music wakeup` 受信時、変更前のスピーカーと音量を記憶した上で、音量を `100%` にして Apple Music の『`WakeUp`』プレイリストを再生。
-   - Discordから `music wakeup stop`（または `music stop` 等）が送られた時だけでなく、Mac本体（キーボードやアプリ画面）で直接音楽が停止された場合もバックグラウンド監視（2秒周期）で自動検知し、先に音量を元の数値へ下げてから元のスピーカーへ自動復元する安全設計を実装。
+   - `music wakeup` 受信時、変更前のスピーカー・音量・リピート設定を記憶した上で、音量を `100%` にして Apple Music の『`WakeUp`』プレイリストを**全曲リピート（エンドレス）**で再生。
+   - **2026-12-11 改修（エンドレス再生の確実化）**: 従来の「`play` 前の `set song repeat to all`」が macOS Apple Music 側で無視される現象と、12/3 変更後に常駐プロセス（`com.mylab.music-automation`）が未再起動だった問題を解消。再生開始後に `song repeat = all` を確認付きリトライで確実に有効化する方式に変更し、曲間の一瞬の途切れで停止誤検知しないよう2回連続非再生判定を導入、停止時に元のリピート設定へ復元するようにして常駐Botを再起動済み。
+   - Discordから `music wakeup stop`（または `music stop` 等）が送られた時だけでなく、Mac本体（キーボードやアプリ画面）で直接音楽が停止された場合もバックグラウンド監視（2秒周期・2回連続非再生で確定）で自動検知し、先に音量を元の数値へ下げてから元のスピーカー・元のリピート設定へ自動復元する安全設計を実装。
 3. **Galaxy S26 Ultra 連携**:
    - 「HTTP Request Shortcuts」にて `MacWakeUp`（再生用）と `MacWakeUp Stop`（停止用）を作成。
    - 「モードとルーチン」にて、平日アラーム解除時に `MacWakeUp` が自動実行されることを確認済み。

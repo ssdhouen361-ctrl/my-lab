@@ -24,6 +24,7 @@ saved_audio_state: dict = {
     "output_volume": None,     # 元のMac本体音量（0〜100）
     "output_muted": False,     # 元々ミュートだったかどうか
     "music_volume": None,      # 元のApple Musicアプリ内音量（0〜100）
+    "song_repeat": None,       # 元のApple Musicリピート設定（off / one / all）
     "channel": None,           # 通知を送るDiscordチャンネル
 }
 
@@ -130,13 +131,68 @@ def set_mac_volume(volume: int, muted: bool = False, music_volume: int = 100) ->
         return False, e.stderr.strip()
 
 
+def get_current_song_repeat() -> Optional[str]:
+    """現在Apple Musicが起動していれば、現在のリピート設定（off / one / all）を取得する"""
+    try:
+        proc = subprocess.run(
+            ["osascript", "-e", 'tell application "System Events" to (name of processes) contains "Music"'],
+            capture_output=True,
+            text=True,
+        )
+        if proc.stdout.strip().lower() != "true":
+            return None
+        res = subprocess.run(
+            ["osascript", "-e", 'tell application "Music" to get song repeat as string'],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        mode = res.stdout.strip().lower()
+        return mode if mode in ("off", "one", "all") else None
+    except Exception:
+        return None
+
+
+def set_song_repeat(mode: str) -> bool:
+    """Apple Musicのリピート設定（off / one / all）を変更する"""
+    if mode not in ("off", "one", "all"):
+        return False
+    try:
+        res = subprocess.run(
+            [
+                "osascript",
+                "-e",
+                f'tell application "Music"\n    set song repeat to {mode}\n    return song repeat as string\nend tell',
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return res.stdout.strip().lower() == mode
+    except Exception:
+        return False
+
+
 def play_apple_music(playlist_name: str, repeat: bool = False) -> tuple[bool, str]:
-    """Apple Musicの指定プレイリストを再生する（repeat=Trueで全曲リピート）"""
+    """Apple Musicの指定プレイリストを再生する（repeat=Trueで全曲リピートを確実に適用）"""
     if repeat:
+        # macOSのApple Musicでは再生前や再生直後の曲読み込み中に
+        # `set song repeat to all` が無視されることがあるため、
+        # 再生開始後に確認しながらリトライして確実に全曲リピートを有効化する
         script = (
             'tell application "Music"\n'
-            '    set song repeat to all\n'
             f'    play playlist "{playlist_name}"\n'
+            '    repeat with i from 1 to 6\n'
+            '        delay 0.5\n'
+            '        set song repeat to all\n'
+            '        if (song repeat as string) is "all" then\n'
+            '            return "all"\n'
+            '        end if\n'
+            '        if i is 4 then\n'
+            '            activate\n'
+            '        end if\n'
+            '    end repeat\n'
+            '    return song repeat as string\n'
             'end tell'
         )
     else:
@@ -180,6 +236,7 @@ def restore_previous_audio() -> str:
     prev_vol = saved_audio_state["output_volume"]
     prev_muted = saved_audio_state["output_muted"]
     prev_m_vol = saved_audio_state["music_volume"]
+    prev_repeat = saved_audio_state["song_repeat"]
 
     restored_info = []
 
@@ -196,6 +253,10 @@ def restore_previous_audio() -> str:
         if ok:
             restored_info.append(f"スピーカー: `{prev_dev}`")
 
+    # 3. リピート設定を元に戻す（起床前に記憶できた場合）
+    if prev_repeat:
+        set_song_repeat(prev_repeat)
+
     summary = " / ".join(restored_info) if restored_info else "設定なし"
     print(f"🔄 元のオーディオ環境に戻しました -> {summary}")
     return summary
@@ -207,18 +268,26 @@ async def watch_music_stop():
     自動的に元の音量・スピーカーへ戻すバックグラウンド監視ループ
     """
     await client.wait_until_ready()
+    stopped_streak = 0
     while not client.is_closed():
         if saved_audio_state["active"]:
-            # 音楽が止まったかどうかチェック
+            # 曲切り替え時の一瞬の読み込みで誤検知しないよう、2回連続（約4秒）非再生なら停止とみなす
             if not is_music_playing():
-                print("🛑 Mac側で音楽の停止を検知しました！元の音量・スピーカーに戻します。")
-                channel = saved_audio_state.get("channel")
-                summary = restore_previous_audio()
-                if channel and summary:
-                    try:
-                        await channel.send(f"⏹️ 音楽の停止を検知したため、元の設定に戻しました（{summary}）")
-                    except Exception:
-                        pass
+                stopped_streak += 1
+                if stopped_streak >= 2:
+                    stopped_streak = 0
+                    print("🛑 Mac側で音楽の停止を検知しました！元の音量・スピーカーに戻します。")
+                    channel = saved_audio_state.get("channel")
+                    summary = restore_previous_audio()
+                    if channel and summary:
+                        try:
+                            await channel.send(f"⏹️ 音楽の停止を検知したため、元の設定に戻しました（{summary}）")
+                        except Exception:
+                            pass
+            else:
+                stopped_streak = 0
+        else:
+            stopped_streak = 0
         await asyncio.sleep(2)
 
 
@@ -255,12 +324,14 @@ async def on_message(message: discord.Message):
         if not saved_audio_state["active"]:
             cur_dev = get_current_speaker()
             cur_vol, cur_muted, cur_m_vol = get_current_volumes()
+            cur_repeat = get_current_song_repeat()
             saved_audio_state["device"] = cur_dev
             saved_audio_state["output_volume"] = cur_vol
             saved_audio_state["output_muted"] = cur_muted
             saved_audio_state["music_volume"] = cur_m_vol
+            saved_audio_state["song_repeat"] = cur_repeat
             saved_audio_state["channel"] = message.channel
-            print(f"💾 変更前の状態を記憶しました: スピーカー={cur_dev}, 音量={cur_vol}% (ミュート={cur_muted})")
+            print(f"💾 変更前の状態を記憶しました: スピーカー={cur_dev}, 音量={cur_vol}% (ミュート={cur_muted}, リピート={cur_repeat})")
 
         # 1. スピーカーを「Mac miniのスピーカー」に切り替え
         spk_ok, spk_msg = switch_to_speaker(AUDIO_DEVICE_NAME)
@@ -280,11 +351,12 @@ async def on_message(message: discord.Message):
             saved_audio_state["active"] = True
             prev_dev_str = saved_audio_state["device"] or "不明"
             prev_vol_str = f"{saved_audio_state['output_volume']}%" if saved_audio_state["output_volume"] is not None else "不明"
-            print(f"🎶 『{PLAYLIST_NAME}』の再生に成功しました！（音量: {WAKEUP_VOLUME}%）")
+            repeat_label = "全曲リピート ON 🔁" if detail == "all" else f"リピート状態: `{detail}`"
+            print(f"🎶 『{PLAYLIST_NAME}』の再生に成功しました！（音量: {WAKEUP_VOLUME}%, リピート: {detail}）")
             await message.channel.send(
                 f"🌅 **起床アラーム起動 (`music wakeup`)**\n"
                 f"🔊 スピーカー: `{AUDIO_DEVICE_NAME}` (音量: `{WAKEUP_VOLUME}%`)\n"
-                f"🎵 プレイリスト『**{PLAYLIST_NAME}**』を再生しました！\n"
+                f"🎵 プレイリスト『**{PLAYLIST_NAME}**』をエンドレス再生しました！（{repeat_label}）\n"
                 f"💡 *音楽を止めると、自動的に元の設定（`{prev_dev_str}` / `{prev_vol_str}`）に戻ります*"
             )
         else:
