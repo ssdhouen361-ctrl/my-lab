@@ -28,6 +28,7 @@ REPO_DIR = Path(os.getenv("REPO_DIR", str(BASE_DIR.parent.parent))).resolve()
 CONVERSATIONS_FILE = BASE_DIR / ".conversations.json"
 BG_CONVERSATIONS_FILE = BASE_DIR / ".bg_conversations.json"
 MODEL_SETTINGS_FILE = BASE_DIR / ".model_settings.json"
+FAST_HISTORY_FILE = BASE_DIR / ".fast_history.json"
 ATTACHMENTS_DIR = BASE_DIR / "attachments"
 
 # 1. 本プロジェクトの .env を読み込む
@@ -92,6 +93,7 @@ GEMINI_FAST_MODEL_ENV = os.getenv("GEMINI_FAST_MODEL", "").strip()
 FAST_ROUTER_ENABLED = os.getenv("FAST_ROUTER_ENABLED", "true").lower() == "true"
 FAST_ROUTER_TIMEOUT_SECONDS = int(os.getenv("FAST_ROUTER_TIMEOUT_SECONDS", "12"))
 FAST_HISTORY_MAX_TURNS = 6
+FAST_HANDOFF_MAX_TURNS = 10
 
 _fast_router_enabled_runtime: bool = FAST_ROUTER_ENABLED
 _groq_model_cache: Optional[list[str]] = None
@@ -99,6 +101,8 @@ _groq_model_cache_at: float = 0.0
 _fast_model_cache: Optional[list[str]] = None
 _fast_model_cache_at: float = 0.0
 _fast_history: dict[str, list[tuple[str, str]]] = {}
+_pending_handoff: dict[str, list[tuple[str, str]]] = {}
+_fast_state_loaded: bool = False
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -937,6 +941,130 @@ async def execute_bg_job(
             pass
 
 
+def _ensure_fast_state_loaded() -> None:
+    """受付係の会話履歴と未申し送りキューをローカルJSONから一度だけ読み込む。"""
+    global _fast_state_loaded
+    if _fast_state_loaded:
+        return
+    _fast_state_loaded = True
+    if not FAST_HISTORY_FILE.exists():
+        return
+    try:
+        raw = json.loads(FAST_HISTORY_FILE.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return
+        for ch_key, entry in raw.items():
+            if not isinstance(entry, dict):
+                continue
+            hist = entry.get("history")
+            if isinstance(hist, list):
+                _fast_history[str(ch_key)] = [
+                    (str(pair[0]), str(pair[1]))
+                    for pair in hist[-FAST_HISTORY_MAX_TURNS:]
+                    if isinstance(pair, (list, tuple)) and len(pair) == 2
+                ]
+            pend = entry.get("pending_handoff")
+            if isinstance(pend, list):
+                _pending_handoff[str(ch_key)] = [
+                    (str(pair[0]), str(pair[1]))
+                    for pair in pend[-FAST_HANDOFF_MAX_TURNS:]
+                    if isinstance(pair, (list, tuple)) and len(pair) == 2
+                ]
+    except Exception as e:
+        print(f"⚠️ .fast_history.json 読み込み失敗: {e}")
+
+
+def _save_fast_state() -> None:
+    """受付係の会話履歴と未申し送りキューをローカルJSONへ永続化する。"""
+    all_keys = set(_fast_history.keys()) | set(_pending_handoff.keys())
+    payload = {}
+    for ch_key in all_keys:
+        h = _fast_history.get(ch_key, [])[-FAST_HISTORY_MAX_TURNS:]
+        p = _pending_handoff.get(ch_key, [])[-FAST_HANDOFF_MAX_TURNS:]
+        if h or p:
+            payload[ch_key] = {
+                "history": [[u, a] for u, a in h],
+                "pending_handoff": [[u, a] for u, a in p],
+            }
+    try:
+        FAST_HISTORY_FILE.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception as e:
+        print(f"⚠️ .fast_history.json 保存失敗: {e}")
+
+
+def record_fast_turn(channel_key: str, user_text: str, reply_text: str) -> None:
+    """受付係の1往復を直近履歴と未申し送りキューの両方に記録する。"""
+    _ensure_fast_state_loaded()
+    u_val = (user_text or "[画像]").strip()[:600]
+    a_val = (reply_text or "").strip()[:800]
+    hist = _fast_history.setdefault(channel_key, [])
+    hist.append((u_val, a_val))
+    if len(hist) > FAST_HISTORY_MAX_TURNS:
+        del hist[:-FAST_HISTORY_MAX_TURNS]
+
+    pend = _pending_handoff.setdefault(channel_key, [])
+    pend.append((u_val, a_val))
+    if len(pend) > FAST_HANDOFF_MAX_TURNS:
+        del pend[:-FAST_HANDOFF_MAX_TURNS]
+    _save_fast_state()
+
+
+def record_agy_turn_to_fast_history(channel_key: str, user_text: str, reply_text: str) -> None:
+    """agy の対応結果を受付係の直近履歴にも共有する（未申し送りキューには入れない）。"""
+    _ensure_fast_state_loaded()
+    u_val = (user_text or "[添付ファイル]").strip()[:400]
+    a_val = (reply_text or "").strip()[:500]
+    if not a_val:
+        return
+    hist = _fast_history.setdefault(channel_key, [])
+    hist.append((u_val, a_val))
+    if len(hist) > FAST_HISTORY_MAX_TURNS:
+        del hist[:-FAST_HISTORY_MAX_TURNS]
+    _save_fast_state()
+
+
+def get_pending_handoff(channel_key: str) -> list[tuple[str, str]]:
+    """指定チャンネルで agy にまだ引き継がれていない受付係との会話一覧を返す。"""
+    _ensure_fast_state_loaded()
+    return list(_pending_handoff.get(channel_key, []))
+
+
+def clear_pending_handoff(channel_key: str) -> None:
+    """指定チャンネルの未申し送りキューをクリアする。"""
+    _ensure_fast_state_loaded()
+    if channel_key in _pending_handoff:
+        _pending_handoff.pop(channel_key, None)
+        _save_fast_state()
+
+
+def clear_fast_channel_state(channel_key: str) -> None:
+    """指定チャンネルの受付係履歴と未申し送りキューをすべてクリアする。"""
+    _ensure_fast_state_loaded()
+    changed = False
+    if channel_key in _fast_history:
+        _fast_history.pop(channel_key, None)
+        changed = True
+    if channel_key in _pending_handoff:
+        _pending_handoff.pop(channel_key, None)
+        changed = True
+    if changed:
+        _save_fast_state()
+
+
+def prepend_pending_handoff_to_prompt(prompt: str, pending: list[tuple[str, str]]) -> str:
+    """未申し送りの受付係会話がある場合、agy 向けプロンプトの先頭に自動添付する。"""
+    if not pending:
+        return prompt
+    lines = ["[直前に受付係（高速AI）とやり取りしていた会話ログ（自動申し送り・未引き継ぎ分）]"]
+    for idx, (u_msg, a_msg) in enumerate(pending, start=1):
+        lines.append(f"({idx}) ユーザー: {u_msg}")
+        lines.append(f"({idx}) 受付係: {a_msg}")
+    lines.append("---")
+    lines.append("[上記の流れを踏まえた今回のユーザー指示]")
+    lines.append(prompt)
+    return "\n".join(lines)
+
+
 def _build_fast_reception_system_prompt() -> str:
     return (
         "あなたは Mac mini 上で動く Discord ボットの「受付係」です。\n"
@@ -1206,6 +1334,7 @@ async def try_fast_reception(
         else:
             return None
 
+    _ensure_fast_state_loaded()
     history = _fast_history.get(channel_key, [])
     result: Optional[tuple[str, str, str]] = None
 
@@ -1235,10 +1364,7 @@ async def try_fast_reception(
         return None
     route, reply, model_label = result
     if route == "fast" and reply:
-        hist = _fast_history.setdefault(channel_key, [])
-        hist.append((raw_text or "[画像]", reply))
-        if len(hist) > FAST_HISTORY_MAX_TURNS:
-            del hist[:-FAST_HISTORY_MAX_TURNS]
+        record_fast_turn(channel_key, raw_text or "[画像]", reply)
         return reply, model_label
     return None
 
@@ -1546,6 +1672,13 @@ async def on_message(message: discord.Message):
             next_bg_job_id += 1
 
         prompt_for_agy = await save_attachments_and_build_prompt(message, bg_prompt_raw)
+        bg_handoff_note = ""
+        if resume_id is None:
+            pending_for_bg = get_pending_handoff(channel_key)
+            if pending_for_bg:
+                prompt_for_agy = prepend_pending_handoff_to_prompt(prompt_for_agy, pending_for_bg)
+                clear_pending_handoff(channel_key)
+                bg_handoff_note = f"\n- 📝 受付係との直前会話（**{len(pending_for_bg)}件**）を自動申し送りしました"
         summary_text = (bg_prompt_raw or "添付ファイルの指示").replace("\n", " ")[:45]
         ch_name = getattr(message.channel, "name", str(message.channel.id))
         job = BgJob(
@@ -1568,7 +1701,7 @@ async def on_message(message: discord.Message):
             f"🚀 **裏エージェント #{job_id}** を起動しました！{mode_label}\n"
             f"- 🧠 使用設定: {bg_profile}\n"
             f"- ⏱️ 時間制限: **{timeout_label}**\n"
-            f"- 📊 現在の並列稼働: **{len(get_running_bg_jobs())} / {AGY_MAX_BG_JOBS}**\n"
+            f"- 📊 現在の並列稼働: **{len(get_running_bg_jobs())} / {AGY_MAX_BG_JOBS}**{bg_handoff_note}\n"
             f"- 💬 表の `#{TARGET_CHANNEL}` はそのまま別の相談に使えます。完了したらここで通知します！\n"
             f"*(状況確認: `!jobs` ／ 途中停止: `!stop {job_id}`)*",
             mention_author=False,
@@ -1605,7 +1738,7 @@ async def on_message(message: discord.Message):
         conversations = load_conversations()
         conversations.pop(channel_key, None)
         save_conversations(conversations)
-        _fast_history.pop(channel_key, None)
+        clear_fast_channel_state(channel_key)
         await message.reply("🧹 このチャンネル（スレッド）の会話履歴をリセットしました。次のメッセージから新しい会話として開始します。", mention_author=False)
         return
 
@@ -1645,11 +1778,13 @@ async def on_message(message: discord.Message):
         groq_model_str = GROQ_FAST_MODEL_ENV or (_groq_model_cache[0] if _groq_model_cache else "自動追従（初回実行時に取得）")
         gemini_key_str = "設定済み" if GEMINI_API_KEY else "未設定"
         gemini_model_str = GEMINI_FAST_MODEL_ENV or (_fast_model_cache[0] if _fast_model_cache else "自動追従（初回実行時に取得）")
+        pending_cnt = len(get_pending_handoff(channel_key))
         await message.reply(
             f"⚡ **受付係（高速即答）設定**\n"
             f"- 状態: **{state_str}**\n"
             f"- ① Groq（テキスト最優先）: APIキー=`{groq_key_str}` / モデル=`{groq_model_str}`\n"
             f"- ② Gemini（画像＆フォールバック）: APIキー=`{gemini_key_str}` / モデル=`{gemini_model_str}`\n"
+            f"- 📝 自動申し送り待ち（次回 `agy` 起動時に引き継ぎ）: **{pending_cnt}件**\n"
             f"- 切替: `!fast on` / `!fast off` ／ 強制agy実行: `!agy <指示>`",
             mention_author=False,
         )
@@ -1681,8 +1816,10 @@ async def on_message(message: discord.Message):
     async with lock:
         estimate_label = estimate_duration_label(raw_text)
         started_at = time.monotonic()
+        pending_handoff = get_pending_handoff(channel_key)
+        handoff_hint = f"\n*(📝 受付係との直前会話 {len(pending_handoff)}件 を自動申し送りします)*" if pending_handoff else ""
         status_msg = await message.reply(
-            f"🤖 受け付けました！Mac mini の `agy` が作業を開始します（目安: **{estimate_label}**）",
+            f"🤖 受け付けました！Mac mini の `agy` が作業を開始します（目安: **{estimate_label}**）{handoff_hint}",
             mention_author=False,
         )
 
@@ -1702,11 +1839,18 @@ async def on_message(message: discord.Message):
                         print(f"⚠️ {pull_warn}")
 
                 prompt_for_agy = await save_attachments_and_build_prompt(message, raw_text)
+                if pending_handoff:
+                    prompt_for_agy = prepend_pending_handoff_to_prompt(prompt_for_agy, pending_handoff)
                 ok, reply_text, new_conv_id = await run_agy_prompt(prompt_for_agy, conv_id)
 
                 if new_conv_id:
                     conversations[channel_key] = new_conv_id
                     save_conversations(conversations)
+
+                if ok and reply_text != "__STOPPED_BY_USER__":
+                    if pending_handoff:
+                        clear_pending_handoff(channel_key)
+                    record_agy_turn_to_fast_history(channel_key, raw_text, reply_text)
 
                 footer = ""
                 changed_files: list[str] = []
