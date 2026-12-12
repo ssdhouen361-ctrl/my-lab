@@ -103,6 +103,9 @@ _fast_model_cache_at: float = 0.0
 _fast_history: dict[str, list[tuple[str, str]]] = {}
 _pending_handoff: dict[str, list[tuple[str, str]]] = {}
 _fast_state_loaded: bool = False
+_repo_index_cache: str = ""
+_repo_index_cache_at: float = 0.0
+REPO_INDEX_CACHE_TTL_SECONDS = 600
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -1065,13 +1068,79 @@ def prepend_pending_handoff_to_prompt(prompt: str, pending: list[tuple[str, str]
     return "\n".join(lines)
 
 
+def _get_repo_project_index_summary() -> str:
+    """projects/ フォルダ名と handoff-log.md の見出しから、受付係用の軽量プロジェクト一覧を動的生成する。"""
+    global _repo_index_cache, _repo_index_cache_at
+    now = time.monotonic()
+    if _repo_index_cache and (now - _repo_index_cache_at) < REPO_INDEX_CACHE_TTL_SECONDS:
+        return _repo_index_cache
+
+    lines: list[str] = [
+        "- ユーザー端末・基盤: Mac mini (母艦), Galaxy S26 Ultra, Galaxy Tab S11, Galaxy Watch (Wear OS), Tailscale, Discord (#gemini-agent / #mac-control)"
+    ]
+
+    projects_dir = REPO_DIR / "projects"
+    proj_items: list[str] = []
+    if projects_dir.is_dir():
+        for child in sorted(projects_dir.iterdir()):
+            if not child.is_dir() or child.name.startswith("."):
+                continue
+            title = ""
+            readme = child / "README.md"
+            if readme.is_file():
+                try:
+                    for raw_line in readme.read_text(encoding="utf-8", errors="ignore").splitlines():
+                        s = raw_line.strip()
+                        if s.startswith("#"):
+                            title = s.lstrip("#").strip()[:60]
+                            break
+                except Exception:
+                    pass
+            proj_items.append(f"{child.name} ({title})" if title else child.name)
+    if proj_items:
+        lines.append("- projects/ 配下: " + " / ".join(proj_items[:15]))
+
+    handoff_file = REPO_DIR / "ai-context" / "handoff-log.md"
+    headings: list[str] = []
+    if handoff_file.is_file():
+        try:
+            seen: set[str] = set()
+            for raw_line in handoff_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if raw_line.startswith("## "):
+                    h = raw_line[3:].strip()[:80]
+                    if h and h not in seen:
+                        seen.add(h)
+                        headings.append(h)
+        except Exception:
+            pass
+    if headings:
+        lines.append("- 過去・稼働中プロジェクト見出し:\n  - " + "\n  - ".join(headings[:15]))
+
+    summary = "\n".join(lines)
+    _repo_index_cache = summary
+    _repo_index_cache_at = now
+    return summary
+
+
 def _build_fast_reception_system_prompt() -> str:
+    project_index = _get_repo_project_index_summary()
     return (
         "あなたは Mac mini 上で動く Discord ボットの「受付係」です。\n"
-        "ユーザーの入力を見て、次のどちらに振り分けるか判定し、必ず JSON のみで返してください。\n"
-        "1. route=\"fast\": リポジトリ(my-lab)のファイル調査・作成・編集、PC上のコマンド実行、状態確認、Git操作が不要な「一般的な質問・相談・雑談・添付画像の解説・考え方の整理」。この場合は簡潔で分かりやすい日本語の回答を reply に入れる。\n"
-        "2. route=\"agy\": リポジトリ内のファイル確認・作成・編集、Mac mini 上でのコマンド実行や調査が必要な作業指示。この場合は reply を空文字にする。\n"
-        "迷った場合や作業指示っぽい場合は必ず route=\"agy\" にしてください。\n"
+        "ユーザーの入力を見て、次のどちらに振り分けるか判定し、必ず JSON のみで返してください。\n\n"
+        "1. route=\"fast\"（あなたが即答してよいケース）:\n"
+        "   - 挨拶・日常会話・雑談\n"
+        "   - 一般的な用語や仕組みの簡単な説明、軽いアイデア出し、短い文章の言い換え・要約\n"
+        "   - リポジトリ作業や深い分析が不要な簡単な質問・添付画像の解説\n"
+        "   ※この場合は簡潔で分かりやすい日本語の回答を reply に入れる。\n\n"
+        "2. route=\"agy\"（必ず裏の高性能エージェント Antigravity に回すべきケース）:\n"
+        "   - リポジトリ(my-lab)内のファイル確認・作成・編集、Mac mini 上のコマンド実行、設定確認、Git操作\n"
+        "   - 下の「ユーザーの既存プロジェクト・環境一覧」に関係する話題・相談・改修・不具合・状況確認（ユーザーが my-lab と明言していなくても、アプリ名・機能名・端末連携などの話題なら必ず agy に回す）\n"
+        "   - 高度な思考・複雑な設計・アーキテクチャ比較・戦略立案・深い分析が必要な相談\n"
+        "   - 最新ニュース・最新サービスの料金や仕様・技術記事の検索など、Web検索（最新情報）が必要な質問\n"
+        "   - 少しでも判断に迷った場合\n"
+        "   ※この場合は reply を空文字 \"\" にする。\n\n"
+        "[ユーザーの既存プロジェクト・環境一覧（自動取得）]\n"
+        f"{project_index}\n\n"
         '出力形式: {"route": "fast" または "agy", "reply": "..."}'
     )
 
