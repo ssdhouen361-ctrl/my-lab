@@ -12,6 +12,11 @@ import discord
 from dotenv import dotenv_values, load_dotenv
 
 try:
+    import httpx
+except ImportError:
+    httpx = None
+
+try:
     from google import genai
     from google.genai import types as genai_types
 except ImportError:
@@ -71,7 +76,17 @@ ALLOWED_USER_IDS: set[int] = {
 # Discordメッセージの文字数上限(2000文字)に対する安全マージン
 MAX_DISCORD_LENGTH = 1900
 
-# 受付係（Gemini API 軽量モデルによる高速即答・振り分け）設定
+# 受付係（Groq / Gemini API 軽量モデルによる高速即答・振り分け）設定
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+GROQ_FAST_MODEL_ENV = os.getenv("GROQ_FAST_MODEL", "").strip()
+GROQ_API_BASE = os.getenv("GROQ_API_BASE", "https://api.groq.com/openai/v1").rstrip("/")
+GROQ_PREFERRED_MODELS = (
+    "llama-3.3-70b-versatile",
+    "qwen/qwen3-32b",
+    "openai/gpt-oss-120b",
+    "openai/gpt-oss-20b",
+    "llama-3.1-8b-instant",
+)
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_FAST_MODEL_ENV = os.getenv("GEMINI_FAST_MODEL", "").strip()
 FAST_ROUTER_ENABLED = os.getenv("FAST_ROUTER_ENABLED", "true").lower() == "true"
@@ -79,6 +94,8 @@ FAST_ROUTER_TIMEOUT_SECONDS = int(os.getenv("FAST_ROUTER_TIMEOUT_SECONDS", "12")
 FAST_HISTORY_MAX_TURNS = 6
 
 _fast_router_enabled_runtime: bool = FAST_ROUTER_ENABLED
+_groq_model_cache: Optional[list[str]] = None
+_groq_model_cache_at: float = 0.0
 _fast_model_cache: Optional[list[str]] = None
 _fast_model_cache_at: float = 0.0
 _fast_history: dict[str, list[tuple[str, str]]] = {}
@@ -920,6 +937,149 @@ async def execute_bg_job(
             pass
 
 
+def _build_fast_reception_system_prompt() -> str:
+    return (
+        "あなたは Mac mini 上で動く Discord ボットの「受付係」です。\n"
+        "ユーザーの入力を見て、次のどちらに振り分けるか判定し、必ず JSON のみで返してください。\n"
+        "1. route=\"fast\": リポジトリ(my-lab)のファイル調査・作成・編集、PC上のコマンド実行、状態確認、Git操作が不要な「一般的な質問・相談・雑談・添付画像の解説・考え方の整理」。この場合は簡潔で分かりやすい日本語の回答を reply に入れる。\n"
+        "2. route=\"agy\": リポジトリ内のファイル確認・作成・編集、Mac mini 上でのコマンド実行や調査が必要な作業指示。この場合は reply を空文字にする。\n"
+        "迷った場合や作業指示っぽい場合は必ず route=\"agy\" にしてください。\n"
+        '出力形式: {"route": "fast" または "agy", "reply": "..."}'
+    )
+
+
+def _parse_reception_json(text: str) -> Optional[tuple[str, str]]:
+    """受付係モデルの出力テキストから (route, reply) を安全に取り出す。"""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return None
+    # <think>...</think> を除去
+    cleaned = re.sub(r"<think>.*?</think>", "", cleaned, flags=re.DOTALL).strip()
+    # コードブロック除去
+    fence_match = re.match(r"^```(?:json)?\s*(.*?)\s*```$", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    if fence_match:
+        cleaned = fence_match.group(1).strip()
+    # 先頭 '{' から末尾 '}' を抽出
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        cleaned = cleaned[start : end + 1]
+    try:
+        data = json.loads(cleaned)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    route = str(data.get("route", "")).strip().lower()
+    reply = str(data.get("reply", "")).strip()
+    if route in ("fast", "agy"):
+        return route, reply
+    return None
+
+
+def _select_groq_api_candidates_sync(http_client: "httpx.Client") -> list[str]:
+    """Groq API の利用可能モデル一覧から受付係に適した高速モデル候補を優先順で返す。"""
+    fallback = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
+    try:
+        resp = http_client.get(
+            f"{GROQ_API_BASE}/models",
+            headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+        )
+        if resp.status_code != 200:
+            return fallback
+        payload = resp.json()
+        available_ids = [
+            str(item.get("id", "")).strip()
+            for item in payload.get("data", [])
+            if isinstance(item, dict) and item.get("id")
+        ]
+    except Exception:
+        return fallback
+
+    if not available_ids:
+        return fallback
+
+    available_set = set(available_ids)
+    selected = [m for m in GROQ_PREFERRED_MODELS if m in available_set][:3]
+    if selected:
+        return selected
+
+    ng_keywords = ("whisper", "guard", "tts", "playai", "safeguard", "orpheus", "compound", "embed")
+    generic = [m for m in available_ids if not any(ng in m.lower() for ng in ng_keywords)]
+    return generic[:3] if generic else fallback
+
+
+def _call_groq_reception_sync(
+    raw_text: str,
+    history: list[tuple[str, str]],
+) -> Optional[tuple[str, str, str]]:
+    """Groq API（爆速・無料枠対応）で即答可能か判定し、(route, reply, provider/model) を返す。"""
+    global _groq_model_cache, _groq_model_cache_at
+    if httpx is None or not GROQ_API_KEY:
+        return None
+
+    timeout_sec = max(5, min(FAST_ROUTER_TIMEOUT_SECONDS, 10))
+    headers = {
+        "Authorization": f"Bearer {GROQ_API_KEY}",
+        "Content-Type": "application/json",
+    }
+
+    with httpx.Client(timeout=timeout_sec) as http_client:
+        now = time.monotonic()
+        if GROQ_FAST_MODEL_ENV:
+            model_candidates = [GROQ_FAST_MODEL_ENV]
+        elif _groq_model_cache and (now - _groq_model_cache_at) < MODELS_CACHE_TTL_SECONDS:
+            model_candidates = _groq_model_cache
+        else:
+            model_candidates = _select_groq_api_candidates_sync(http_client)
+            if model_candidates:
+                _groq_model_cache = model_candidates
+                _groq_model_cache_at = now
+        if not model_candidates:
+            return None
+
+        messages: list[dict[str, str]] = [
+            {"role": "system", "content": _build_fast_reception_system_prompt()}
+        ]
+        for u_msg, a_msg in history[-FAST_HISTORY_MAX_TURNS:]:
+            messages.append({"role": "user", "content": u_msg[:400]})
+            messages.append({"role": "assistant", "content": json.dumps({"route": "fast", "reply": a_msg[:400]}, ensure_ascii=False)})
+        messages.append({"role": "user", "content": raw_text})
+
+        last_err: Optional[Exception] = None
+        for model_name in model_candidates:
+            try:
+                body = {
+                    "model": model_name,
+                    "messages": messages,
+                    "temperature": 0.3,
+                    "max_tokens": 1024,
+                    "response_format": {"type": "json_object"},
+                }
+                resp = http_client.post(f"{GROQ_API_BASE}/chat/completions", headers=headers, json=body)
+                if resp.status_code == 401:
+                    raise RuntimeError(f"Groq API 認証エラー (401): APIキーを確認してください")
+                if resp.status_code != 200:
+                    err_preview = resp.text[:240].replace("\n", " ")
+                    raise RuntimeError(f"HTTP {resp.status_code}: {err_preview}")
+                data = resp.json()
+                choices = data.get("choices") or []
+                content = (choices[0].get("message", {}).get("content", "") if choices else "").strip()
+                parsed = _parse_reception_json(content)
+                if parsed is not None:
+                    route, reply = parsed
+                    return route, reply, f"groq/{model_name}"
+            except Exception as e:
+                last_err = e
+                print(f"⚠️ 受付係 Groqモデル {model_name} 失敗 (次候補へ): {type(e).__name__}: {e}")
+                if "401" in str(e):
+                    break
+                continue
+        if last_err is not None:
+            raise last_err
+    return None
+
+
 def _select_flash_api_candidates_sync(client: "genai.Client") -> list[str]:
     """利用可能な Gemini API モデル一覧から最新の Flash 系モデル候補を優先順で返す。"""
     candidates: list[tuple[tuple[int, ...], int, str]] = []
@@ -960,7 +1120,7 @@ def _call_fast_reception_sync(
     image_parts: list[tuple[bytes, str]],
     history: list[tuple[str, str]],
 ) -> Optional[tuple[str, str, str]]:
-    """Gemini API 軽量モデルで即答可能か判定し、(route, reply, model_name) を返す。失敗時は None。"""
+    """Gemini API 軽量モデルで即答可能か判定し、(route, reply, provider/model) を返す。失敗時は None。"""
     global _fast_model_cache, _fast_model_cache_at
     if genai is None or genai_types is None or not GEMINI_API_KEY:
         return None
@@ -986,14 +1146,7 @@ def _call_fast_reception_sync(
             lines.append(f"User: {u_msg[:300]}\nAssistant: {a_msg[:300]}")
         history_block = "\n\n[直近の会話]\n" + "\n---\n".join(lines)
 
-    system_prompt = (
-        "あなたは Mac mini 上で動く Discord ボットの「受付係」です。\n"
-        "ユーザーの入力を見て、次のどちらに振り分けるか判定し、必ず JSON のみで返してください。\n"
-        "1. route=\"fast\": リポジトリ(my-lab)のファイル調査・作成・編集、PC上のコマンド実行、状態確認、Git操作が不要な「一般的な質問・相談・雑談・添付画像の解説・考え方の整理」。この場合は簡潔で分かりやすい日本語の回答を reply に入れる。\n"
-        "2. route=\"agy\": リポジトリ内のファイル確認・作成・編集、Mac mini 上でのコマンド実行や調査が必要な作業指示。この場合は reply を空文字にする。\n"
-        "迷った場合や作業指示っぽい場合は必ず route=\"agy\" にしてください。\n"
-        '出力形式: {"route": "fast" または "agy", "reply": "..."}'
-    )
+    system_prompt = _build_fast_reception_system_prompt()
 
     contents: list = []
     prompt_text = (raw_text or "添付画像を確認してください。") + history_block
@@ -1014,16 +1167,13 @@ def _call_fast_reception_sync(
                 ),
             )
             text = (getattr(resp, "text", None) or "").strip()
-            if not text:
-                continue
-            data = json.loads(text)
-            route = str(data.get("route", "")).strip().lower()
-            reply = str(data.get("reply", "")).strip()
-            if route in ("fast", "agy"):
-                return route, reply, model_name
+            parsed = _parse_reception_json(text)
+            if parsed is not None:
+                route, reply = parsed
+                return route, reply, f"gemini/{model_name}"
         except Exception as e:
             last_err = e
-            print(f"⚠️ 受付係モデル {model_name} 失敗 (次候補へ): {type(e).__name__}: {e}")
+            print(f"⚠️ 受付係 Geminiモデル {model_name} 失敗 (次候補へ): {type(e).__name__}: {e}")
             continue
     if last_err is not None:
         raise last_err
@@ -1035,8 +1185,12 @@ async def try_fast_reception(
     raw_text: str,
     channel_key: str,
 ) -> Optional[tuple[str, str]]:
-    """受付係で即答できた場合 (reply_text, model_name) を返す。agy に回す・失敗時は None。"""
-    if not _fast_router_enabled_runtime or not GEMINI_API_KEY or genai is None:
+    """受付係で即答できた場合 (reply_text, provider/model) を返す。agy に回す・失敗時は None。
+    優先順: テキストのみ → Groq → Gemini → agy / 画像あり → Gemini → agy
+    """
+    has_groq = bool(GROQ_API_KEY and httpx is not None)
+    has_gemini = bool(GEMINI_API_KEY and genai is not None)
+    if not _fast_router_enabled_runtime or (not has_groq and not has_gemini):
         return None
 
     # 画像以外の添付ファイルがある場合はファイル処理が必要なため agy に回す
@@ -1053,24 +1207,39 @@ async def try_fast_reception(
             return None
 
     history = _fast_history.get(channel_key, [])
-    try:
-        result = await asyncio.wait_for(
-            asyncio.to_thread(_call_fast_reception_sync, raw_text, image_parts, history),
-            timeout=FAST_ROUTER_TIMEOUT_SECONDS,
-        )
-    except Exception as e:
-        print(f"⚠️ 受付係フォールバック (agyへ切替): {e}")
-        return None
+    result: Optional[tuple[str, str, str]] = None
+
+    # 1. テキストのみの場合は爆速の Groq を最優先で試行
+    if not image_parts and has_groq and raw_text:
+        try:
+            result = await asyncio.wait_for(
+                asyncio.to_thread(_call_groq_reception_sync, raw_text, history),
+                timeout=max(5, min(FAST_ROUTER_TIMEOUT_SECONDS, 10)),
+            )
+        except Exception as e:
+            print(f"⚠️ 受付係 Groq フォールバック: {type(e).__name__}: {e}")
+            result = None
+
+    # 2. Groq で回答できなかった場合（または画像付き）は Gemini を試行
+    if result is None and has_gemini:
+        try:
+            result = await asyncio.wait_for(
+                asyncio.to_thread(_call_fast_reception_sync, raw_text, image_parts, history),
+                timeout=FAST_ROUTER_TIMEOUT_SECONDS,
+            )
+        except Exception as e:
+            print(f"⚠️ 受付係 Gemini フォールバック (agyへ切替): {type(e).__name__}: {e}")
+            result = None
 
     if not result:
         return None
-    route, reply, model_name = result
+    route, reply, model_label = result
     if route == "fast" and reply:
         hist = _fast_history.setdefault(channel_key, [])
         hist.append((raw_text or "[画像]", reply))
         if len(hist) > FAST_HISTORY_MAX_TURNS:
             del hist[:-FAST_HISTORY_MAX_TURNS]
-        return reply, model_name
+        return reply, model_label
     return None
 
 
@@ -1089,6 +1258,13 @@ async def on_ready():
     print(f"🤖 実行コマンド: {AGY_BIN} (mode={AGY_MODE}, sandbox=True)")
     print(f"🧠 表チャット設定: {format_model_profile(ms['main_model'], ms['main_effort'], main_actual or None)}")
     print(f"🚀 裏エージェント: 最大{AGY_MAX_BG_JOBS}並列 / タイムアウト={bg_timeout_label} / {format_model_profile(ms['bg_model'], ms['bg_effort'], bg_actual or None)}")
+    fast_providers = []
+    if GROQ_API_KEY and httpx is not None:
+        fast_providers.append("Groq")
+    if GEMINI_API_KEY and genai is not None:
+        fast_providers.append("Gemini")
+    fast_desc = " → ".join(fast_providers) if fast_providers else "未設定"
+    print(f"⚡ 受付係(高速即答): {'ON' if _fast_router_enabled_runtime else 'OFF'} ({fast_desc})")
     print(f"🔄 GitHub自動プッシュ: {'ON' if AUTO_GIT_PUSH else 'OFF'}")
     print("==========================================")
 
@@ -1429,6 +1605,7 @@ async def on_message(message: discord.Message):
         conversations = load_conversations()
         conversations.pop(channel_key, None)
         save_conversations(conversations)
+        _fast_history.pop(channel_key, None)
         await message.reply("🧹 このチャンネル（スレッド）の会話履歴をリセットしました。次のメッセージから新しい会話として開始します。", mention_author=False)
         return
 
@@ -1464,12 +1641,15 @@ async def on_message(message: discord.Message):
         elif lower_text == "!fast off":
             _fast_router_enabled_runtime = False
         state_str = "ON（有効）" if _fast_router_enabled_runtime else "OFF（無効・常にagy）"
-        key_str = "設定済み" if GEMINI_API_KEY else "未設定"
-        model_str = GEMINI_FAST_MODEL_ENV or _fast_model_cache or "自動追従（初回実行時に取得）"
+        groq_key_str = "設定済み" if GROQ_API_KEY else "未設定"
+        groq_model_str = GROQ_FAST_MODEL_ENV or (_groq_model_cache[0] if _groq_model_cache else "自動追従（初回実行時に取得）")
+        gemini_key_str = "設定済み" if GEMINI_API_KEY else "未設定"
+        gemini_model_str = GEMINI_FAST_MODEL_ENV or (_fast_model_cache[0] if _fast_model_cache else "自動追従（初回実行時に取得）")
         await message.reply(
             f"⚡ **受付係（高速即答）設定**\n"
             f"- 状態: **{state_str}**\n"
-            f"- APIキー: `{key_str}` / 使用モデル: `{model_str}`\n"
+            f"- ① Groq（テキスト最優先）: APIキー=`{groq_key_str}` / モデル=`{groq_model_str}`\n"
+            f"- ② Gemini（画像＆フォールバック）: APIキー=`{gemini_key_str}` / モデル=`{gemini_model_str}`\n"
             f"- 切替: `!fast on` / `!fast off` ／ 強制agy実行: `!agy <指示>`",
             mention_author=False,
         )
