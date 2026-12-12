@@ -79,7 +79,7 @@ FAST_ROUTER_TIMEOUT_SECONDS = int(os.getenv("FAST_ROUTER_TIMEOUT_SECONDS", "12")
 FAST_HISTORY_MAX_TURNS = 6
 
 _fast_router_enabled_runtime: bool = FAST_ROUTER_ENABLED
-_fast_model_cache: Optional[str] = None
+_fast_model_cache: Optional[list[str]] = None
 _fast_model_cache_at: float = 0.0
 _fast_history: dict[str, list[tuple[str, str]]] = {}
 
@@ -920,16 +920,19 @@ async def execute_bg_job(
             pass
 
 
-def _select_best_flash_api_model_sync(client: "genai.Client") -> Optional[str]:
-    """利用可能な Gemini API モデル一覧から最新の Flash 系モデルを自動選択する。"""
+def _select_flash_api_candidates_sync(client: "genai.Client") -> list[str]:
+    """利用可能な Gemini API モデル一覧から最新の Flash 系モデル候補を優先順で返す。"""
     candidates: list[tuple[tuple[int, ...], int, str]] = []
+    has_flash_latest = False
     for m in client.models.list():
         name = getattr(m, "name", "") or ""
         short_name = name.removeprefix("models/")
         lower = short_name.lower()
+        if short_name == "gemini-flash-latest":
+            has_flash_latest = True
         if "gemini" not in lower or "flash" not in lower:
             continue
-        if any(ng in lower for ng in ("embedding", "aqa", "imagen", "veo", "tts", "audio", "live")):
+        if any(ng in lower for ng in ("embedding", "aqa", "imagen", "veo", "tts", "audio", "live", "image")):
             continue
         methods = getattr(m, "supported_actions", None) or getattr(m, "supported_generation_methods", None) or []
         if methods and not any("generateContent" in str(x) for x in methods):
@@ -945,10 +948,11 @@ def _select_best_flash_api_model_sync(client: "genai.Client") -> Optional[str]:
             priority -= 1
         candidates.append((ver, priority, short_name))
 
-    if not candidates:
-        return None
     candidates.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
-    return candidates[0][2]
+    result = [x[2] for x in candidates[:3]]
+    if has_flash_latest and "gemini-flash-latest" not in result:
+        result.append("gemini-flash-latest")
+    return result
 
 
 def _call_fast_reception_sync(
@@ -963,16 +967,16 @@ def _call_fast_reception_sync(
 
     client = genai.Client(api_key=GEMINI_API_KEY)
     now = time.monotonic()
-    model_name = GEMINI_FAST_MODEL_ENV
-    if not model_name:
-        if _fast_model_cache and (now - _fast_model_cache_at) < MODELS_CACHE_TTL_SECONDS:
-            model_name = _fast_model_cache
-        else:
-            model_name = _select_best_flash_api_model_sync(client)
-            if model_name:
-                _fast_model_cache = model_name
-                _fast_model_cache_at = now
-    if not model_name:
+    if GEMINI_FAST_MODEL_ENV:
+        model_candidates = [GEMINI_FAST_MODEL_ENV]
+    elif _fast_model_cache and (now - _fast_model_cache_at) < MODELS_CACHE_TTL_SECONDS:
+        model_candidates = _fast_model_cache
+    else:
+        model_candidates = _select_flash_api_candidates_sync(client)
+        if model_candidates:
+            _fast_model_cache = model_candidates
+            _fast_model_cache_at = now
+    if not model_candidates:
         return None
 
     history_block = ""
@@ -997,24 +1001,33 @@ def _call_fast_reception_sync(
     for img_bytes, mime in image_parts:
         contents.append(genai_types.Part.from_bytes(data=img_bytes, mime_type=mime))
 
-    resp = client.models.generate_content(
-        model=model_name,
-        contents=contents,
-        config=genai_types.GenerateContentConfig(
-            system_instruction=system_prompt,
-            response_mime_type="application/json",
-            temperature=0.3,
-        ),
-    )
-    text = (getattr(resp, "text", None) or "").strip()
-    if not text:
-        return None
-    data = json.loads(text)
-    route = str(data.get("route", "")).strip().lower()
-    reply = str(data.get("reply", "")).strip()
-    if route not in ("fast", "agy"):
-        return None
-    return route, reply, model_name
+    last_err: Optional[Exception] = None
+    for model_name in model_candidates:
+        try:
+            resp = client.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config=genai_types.GenerateContentConfig(
+                    system_instruction=system_prompt,
+                    response_mime_type="application/json",
+                    temperature=0.3,
+                ),
+            )
+            text = (getattr(resp, "text", None) or "").strip()
+            if not text:
+                continue
+            data = json.loads(text)
+            route = str(data.get("route", "")).strip().lower()
+            reply = str(data.get("reply", "")).strip()
+            if route in ("fast", "agy"):
+                return route, reply, model_name
+        except Exception as e:
+            last_err = e
+            print(f"⚠️ 受付係モデル {model_name} 失敗 (次候補へ): {type(e).__name__}: {e}")
+            continue
+    if last_err is not None:
+        raise last_err
+    return None
 
 
 async def try_fast_reception(
