@@ -11,6 +11,13 @@ from typing import Optional
 import discord
 from dotenv import dotenv_values, load_dotenv
 
+try:
+    from google import genai
+    from google.genai import types as genai_types
+except ImportError:
+    genai = None
+    genai_types = None
+
 BASE_DIR = Path(__file__).resolve().parent
 REPO_DIR = Path(os.getenv("REPO_DIR", str(BASE_DIR.parent.parent))).resolve()
 CONVERSATIONS_FILE = BASE_DIR / ".conversations.json"
@@ -63,6 +70,18 @@ ALLOWED_USER_IDS: set[int] = {
 
 # Discordメッセージの文字数上限(2000文字)に対する安全マージン
 MAX_DISCORD_LENGTH = 1900
+
+# 受付係（Gemini API 軽量モデルによる高速即答・振り分け）設定
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_FAST_MODEL_ENV = os.getenv("GEMINI_FAST_MODEL", "").strip()
+FAST_ROUTER_ENABLED = os.getenv("FAST_ROUTER_ENABLED", "true").lower() == "true"
+FAST_ROUTER_TIMEOUT_SECONDS = int(os.getenv("FAST_ROUTER_TIMEOUT_SECONDS", "12"))
+FAST_HISTORY_MAX_TURNS = 6
+
+_fast_router_enabled_runtime: bool = FAST_ROUTER_ENABLED
+_fast_model_cache: Optional[str] = None
+_fast_model_cache_at: float = 0.0
+_fast_history: dict[str, list[tuple[str, str]]] = {}
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -901,6 +920,147 @@ async def execute_bg_job(
             pass
 
 
+def _select_best_flash_api_model_sync(client: "genai.Client") -> Optional[str]:
+    """利用可能な Gemini API モデル一覧から最新の Flash 系モデルを自動選択する。"""
+    candidates: list[tuple[tuple[int, ...], int, str]] = []
+    for m in client.models.list():
+        name = getattr(m, "name", "") or ""
+        short_name = name.removeprefix("models/")
+        lower = short_name.lower()
+        if "gemini" not in lower or "flash" not in lower:
+            continue
+        if any(ng in lower for ng in ("embedding", "aqa", "imagen", "veo", "tts", "audio", "live")):
+            continue
+        methods = getattr(m, "supported_actions", None) or getattr(m, "supported_generation_methods", None) or []
+        if methods and not any("generateContent" in str(x) for x in methods):
+            continue
+        ver = _extract_gemini_version(short_name)
+        if not ver:
+            continue
+        # 安定版（preview/expでない、かつliteでない）を優先
+        priority = 2
+        if "lite" in lower:
+            priority -= 1
+        if "preview" in lower or "exp" in lower:
+            priority -= 1
+        candidates.append((ver, priority, short_name))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+    return candidates[0][2]
+
+
+def _call_fast_reception_sync(
+    raw_text: str,
+    image_parts: list[tuple[bytes, str]],
+    history: list[tuple[str, str]],
+) -> Optional[tuple[str, str, str]]:
+    """Gemini API 軽量モデルで即答可能か判定し、(route, reply, model_name) を返す。失敗時は None。"""
+    global _fast_model_cache, _fast_model_cache_at
+    if genai is None or genai_types is None or not GEMINI_API_KEY:
+        return None
+
+    client = genai.Client(api_key=GEMINI_API_KEY)
+    now = time.monotonic()
+    model_name = GEMINI_FAST_MODEL_ENV
+    if not model_name:
+        if _fast_model_cache and (now - _fast_model_cache_at) < MODELS_CACHE_TTL_SECONDS:
+            model_name = _fast_model_cache
+        else:
+            model_name = _select_best_flash_api_model_sync(client)
+            if model_name:
+                _fast_model_cache = model_name
+                _fast_model_cache_at = now
+    if not model_name:
+        return None
+
+    history_block = ""
+    if history:
+        lines = []
+        for u_msg, a_msg in history[-FAST_HISTORY_MAX_TURNS:]:
+            lines.append(f"User: {u_msg[:300]}\nAssistant: {a_msg[:300]}")
+        history_block = "\n\n[直近の会話]\n" + "\n---\n".join(lines)
+
+    system_prompt = (
+        "あなたは Mac mini 上で動く Discord ボットの「受付係」です。\n"
+        "ユーザーの入力を見て、次のどちらに振り分けるか判定し、必ず JSON のみで返してください。\n"
+        "1. route=\"fast\": リポジトリ(my-lab)のファイル調査・作成・編集、PC上のコマンド実行、状態確認、Git操作が不要な「一般的な質問・相談・雑談・添付画像の解説・考え方の整理」。この場合は簡潔で分かりやすい日本語の回答を reply に入れる。\n"
+        "2. route=\"agy\": リポジトリ内のファイル確認・作成・編集、Mac mini 上でのコマンド実行や調査が必要な作業指示。この場合は reply を空文字にする。\n"
+        "迷った場合や作業指示っぽい場合は必ず route=\"agy\" にしてください。\n"
+        '出力形式: {"route": "fast" または "agy", "reply": "..."}'
+    )
+
+    contents: list = []
+    prompt_text = (raw_text or "添付画像を確認してください。") + history_block
+    contents.append(prompt_text)
+    for img_bytes, mime in image_parts:
+        contents.append(genai_types.Part.from_bytes(data=img_bytes, mime_type=mime))
+
+    resp = client.models.generate_content(
+        model=model_name,
+        contents=contents,
+        config=genai_types.GenerateContentConfig(
+            system_instruction=system_prompt,
+            response_mime_type="application/json",
+            temperature=0.3,
+        ),
+    )
+    text = (getattr(resp, "text", None) or "").strip()
+    if not text:
+        return None
+    data = json.loads(text)
+    route = str(data.get("route", "")).strip().lower()
+    reply = str(data.get("reply", "")).strip()
+    if route not in ("fast", "agy"):
+        return None
+    return route, reply, model_name
+
+
+async def try_fast_reception(
+    message: discord.Message,
+    raw_text: str,
+    channel_key: str,
+) -> Optional[tuple[str, str]]:
+    """受付係で即答できた場合 (reply_text, model_name) を返す。agy に回す・失敗時は None。"""
+    if not _fast_router_enabled_runtime or not GEMINI_API_KEY or genai is None:
+        return None
+
+    # 画像以外の添付ファイルがある場合はファイル処理が必要なため agy に回す
+    image_parts: list[tuple[bytes, str]] = []
+    for att in message.attachments:
+        ctype = (att.content_type or "").lower()
+        if ctype.startswith("image/"):
+            try:
+                data = await att.read()
+                image_parts.append((data, ctype))
+            except Exception:
+                return None
+        else:
+            return None
+
+    history = _fast_history.get(channel_key, [])
+    try:
+        result = await asyncio.wait_for(
+            asyncio.to_thread(_call_fast_reception_sync, raw_text, image_parts, history),
+            timeout=FAST_ROUTER_TIMEOUT_SECONDS,
+        )
+    except Exception as e:
+        print(f"⚠️ 受付係フォールバック (agyへ切替): {e}")
+        return None
+
+    if not result:
+        return None
+    route, reply, model_name = result
+    if route == "fast" and reply:
+        hist = _fast_history.setdefault(channel_key, [])
+        hist.append((raw_text or "[画像]", reply))
+        if len(hist) > FAST_HISTORY_MAX_TURNS:
+            del hist[:-FAST_HISTORY_MAX_TURNS]
+        return reply, model_name
+    return None
+
+
 @client.event
 async def on_ready():
     init_next_bg_job_id()
@@ -1282,6 +1442,44 @@ async def on_message(message: discord.Message):
             mention_author=False,
         )
         return
+
+    # 組み込みコマンド: !fast [on|off]
+    if lower_text in ("!fast", "!fast on", "!fast off"):
+        global _fast_router_enabled_runtime
+        if lower_text == "!fast on":
+            _fast_router_enabled_runtime = True
+        elif lower_text == "!fast off":
+            _fast_router_enabled_runtime = False
+        state_str = "ON（有効）" if _fast_router_enabled_runtime else "OFF（無効・常にagy）"
+        key_str = "設定済み" if GEMINI_API_KEY else "未設定"
+        model_str = GEMINI_FAST_MODEL_ENV or _fast_model_cache or "自動追従（初回実行時に取得）"
+        await message.reply(
+            f"⚡ **受付係（高速即答）設定**\n"
+            f"- 状態: **{state_str}**\n"
+            f"- APIキー: `{key_str}` / 使用モデル: `{model_str}`\n"
+            f"- 切替: `!fast on` / `!fast off` ／ 強制agy実行: `!agy <指示>`",
+            mention_author=False,
+        )
+        return
+
+    # 強制 agy 実行コマンド: !agy <指示>
+    force_agy = False
+    agy_cmd_match = re.match(r"^!agy(?:\s+(.*))?$", norm_raw, flags=re.IGNORECASE | re.DOTALL)
+    if agy_cmd_match:
+        force_agy = True
+        raw_text = (agy_cmd_match.group(1) or "").strip()
+        if not raw_text and not message.attachments:
+            await message.reply("💡 使い方: `!agy <指示内容>`（受付係をスキップして直接 agy を呼び出します）", mention_author=False)
+            return
+
+    # 受付係（高速即答・振り分け）
+    if not force_agy:
+        async with message.channel.typing():
+            fast_res = await try_fast_reception(message, raw_text, channel_key)
+        if fast_res is not None:
+            fast_reply, fast_model = fast_res
+            await send_long_reply(message, f"{fast_reply}\n\n-# ⚡ 受付係 (`{fast_model}`)")
+            return
 
     lock = get_agent_lock()
     if lock.locked():
