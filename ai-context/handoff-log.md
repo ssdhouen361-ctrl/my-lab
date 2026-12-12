@@ -385,3 +385,26 @@
 - その他実戦で気になった点やユーザーからの追加要望事項
 
 ---
+
+## 2026-12-13: Discord AIエージェント（`#gemini-agent`）高速受付係の導入と Gemini API 無料枠 503 調査
+
+### 1. 実施した作業
+- **ローカルLLM活用の検討と環境確認:**
+  - Mac mini のスペック（Apple M6 / メモリ 16GB）を確認。
+  - まずはメモリを圧迫しない「クラウドの軽量モデル（Gemini API）」を受付係（ルーター＆即答）として導入する方針に決定。
+- **受付係（高速即答・自動振り分け）の実装:**
+  - [projects/discord-ai-agent/requirements.txt](../projects/discord-ai-agent/requirements.txt) に `google-genai` を追加し、`.venv` にインストール。
+  - [projects/discord-ai-agent/bot.py](../projects/discord-ai-agent/bot.py) に `try_fast_reception` を組み込み。
+    - モデル名をハードコードせず、`models.list()` から最新の Flash 系モデル候補（最大4候補）を動的に取得して優先順に試行（`.env` の `GEMINI_FAST_MODEL` で上書き可能）。
+    - ファイル操作やコマンド実行が不要な質問・画像解説は即答し、作業が必要な場合や API エラー時は自動で通常の `agy` ルートへフォールバック。
+    - `!fast` / `!fast on` / `!fast off`（オン・オフ切替）、`!agy <指示>`（強制 `agy` 実行）コマンドを追加。
+
+### 2. 動作確認と課題（Gemini API 無料枠の 503 混雑）
+- **現象:** 深夜帯（0時台）のテストにおいて、Gemini API 無料枠（`GEMINI_API_KEY`）で `503 UNAVAILABLE`（混雑）およびタイムアウトが頻発し、設計通り `agy` へ自動フォールバックする事象を確認。
+- **原因:** 過去の記録（2026-11-18 時点の `gemini-3.8-flash` 夜間混雑）と同様、Google AI Studio 無料枠はピーク・深夜帯に有料トラフィックが優先されるため `503` が発生しやすい仕様によるもの。
+- **調査した解決策（今後の選択肢）:**
+  1. **ローカルLLM（Ollama 等）への切り替え:** 受付係を Mac mini 内のローカルモデルにすることで 503 を完全に回避（メモリを数GB消費）。
+  2. **Gemini API の有料枠（従量課金 / Tier 1）への移行:** 混雑する無料枠プールから外れるため 503 が激減。
+  3. **現在のまま運用（または `!fast off`）:** 空いている時間帯のみ即答し、混雑時は `agy` へフォールバック。
+
+---
